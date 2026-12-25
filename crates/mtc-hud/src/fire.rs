@@ -1236,7 +1236,7 @@ impl FireControl {
     /// Of the loaded charge's two arcs to a target, whether the strip guides to the high one: the
     /// player's choice, else as the automatic choice would take them.
     fn guides_high(&self, label: &str, s: &Solution) -> bool {
-        self.arcs_chosen.get(label).copied().unwrap_or_else(|| auto_takes_high(self.elevation_range, s.low, s.high, false, false, self.loaded_no_disperse(s.low), self.loaded_no_disperse(s.high)))
+        self.arcs_chosen.get(label).copied().unwrap_or_else(|| auto_takes_high(self.elevation_range, s.low, s.high, false, false, false, false, self.loaded_no_disperse(s.low), self.loaded_no_disperse(s.high)))
     }
 
     /// The player picks the low or the high arc for the selected target (a click on a panel): the
@@ -1255,7 +1255,7 @@ impl FireControl {
         let (_, s) = self.selected()?;
         Some(match s.plan {
             Some(p) => auto_takes_high(self.elevation_range, p.low, p.high, p.low_blocked.is_some(), p.high_blocked.is_some(), p.low_hint.is_some(), p.high_hint.is_some(), p.low_no_disperse, p.high_no_disperse),
-            None => auto_takes_high(self.elevation_range, s.low, s.high, false, false, self.loaded_no_disperse(s.low), self.loaded_no_disperse(s.high)),
+            None => auto_takes_high(self.elevation_range, s.low, s.high, false, false, false, false, self.loaded_no_disperse(s.low), self.loaded_no_disperse(s.high)),
         })
     }
 
