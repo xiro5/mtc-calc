@@ -230,6 +230,47 @@ pub struct ShotPath {
     pub lands_on: Option<&'static str>,
 }
 
+/// Live preview of what the currently aimed gun will hit before firing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PreShotPreview {
+    /// Predicted landing when it stays on the map; `None` when the shell flies off the map.
+    pub landing: Option<Prediction>,
+    /// What the shell hits: `"ground"`, `"water"`, obstacle kind, or `"off_map"`.
+    pub lands_on: &'static str,
+    /// Horizontal error (m) from the selected target when both exist and landing is on the map.
+    pub target_error_m: Option<f64>,
+    /// Closest obstacle inside the ignored near-muzzle zone (`< 60 m` solid / `< 100 m` destructible).
+    pub near: Option<route::NearObstacle>,
+    /// Whether a cluster shell fails to disperse before impact on the current aim.
+    pub no_disperse: bool,
+    /// Whether a time-fuze shell airbursts short (> 2880 m path) on the current aim.
+    pub airburst_short: bool,
+}
+
+impl PreShotPreview {
+    /// Compact one-line summary suitable for logs or HUD warning badges.
+    pub fn summary_line(&self) -> String {
+        let mut parts = Vec::new();
+        match self.landing {
+            Some(l) => parts.push(format!("{} {:.0} m", self.lands_on, l.distance_m)),
+            None => parts.push(self.lands_on.to_owned()),
+        }
+        if let Some(err) = self.target_error_m {
+            parts.push(format!("off {err:.0} m"));
+        }
+        if let Some(near) = self.near {
+            parts.push(route::near_note(near));
+        }
+        if self.no_disperse {
+            parts.push("NO DISPERSE".to_owned());
+        }
+        if self.airburst_short {
+            parts.push("AIRBURST SHORT".to_owned());
+        }
+        parts.join(" · ")
+    }
+}
+
 /// One shot's flight for the flight panel: the ground along its line of fire a little past where
 /// it comes down and the shell's path there (one point every 1/60 s from launch), in metres from
 /// the gun and above the gun's ground, and the charge it flies at.
@@ -1038,6 +1079,49 @@ impl FireControl {
     /// Where the loaded shell lands fired now, as last worked out.
     pub fn prediction(&self) -> Option<&Prediction> {
         self.prediction.as_ref()
+    }
+
+    /// Live preview before firing: predicted landing, what it hits (`ground`, `water`, obstacle
+    /// kind, or `off_map`), distance error to the selected target, near-muzzle obstacle warning
+    /// (`< 60 m` solid / `< 100 m` destructible), and cluster / time-fuze alerts.
+    pub fn pre_shot_preview(&self, gun: (f64, f64), (elevation, azimuth): (f64, f64), seat: Option<CrewSeat>, mounted: Option<bool>) -> Option<PreShotPreview> {
+        let (map, pick) = (self.map?, self.shell.as_ref().filter(|p| p.charge_known)?);
+        let launch = self.launch_seated(&pick.weapon, seat, mounted);
+        let projectile = pick.shell.projectile();
+        let Some(landing) = self.landing_from(gun, (elevation, azimuth), seat, mounted) else {
+            return Some(PreShotPreview {
+                landing: None,
+                lands_on: "off_map",
+                target_error_m: None,
+                near: None,
+                no_disperse: false,
+                airburst_short: false,
+            });
+        };
+        let shot = self.shot_path(gun, (elevation, azimuth), &landing, seat, mounted);
+        let target_error_m = self.selected().map(|(a, _)| {
+            mtc_ballistics::studs_to_meters(mtc_ballistics::distance(landing.map.0, landing.map.1, a.map.0, a.map.1, 0.0, 0.0) * map.size_studs)
+        });
+        let near = self.world().map(|world| {
+            let line = gun_line(&world, map, gun, launch.right_m, azimuth);
+            let path = launch.trajectory(&projectile, elevation, landing.distance_m.min(120.0).max(route::FROM_M), WORLD_DEEPEST_M);
+            route::near_obstacle(&line, &path, None)
+        }).flatten();
+        let no_disperse = projectile.disperses(elevation, landing.time_s) == Some(false);
+        let airburst_short = time_fuze_airburst_short(
+            Some(pick),
+            &projectile,
+            Some(Arc { elevation, time_of_flight: landing.time_s }),
+            launch.seen(elevation, landing.distance_m, landing.stop.map_or(0.0, |s| s.y_m)).0,
+        );
+        Some(PreShotPreview {
+            landing: Some(landing),
+            lands_on: shot.lands_on.unwrap_or("ground"),
+            target_error_m,
+            near,
+            no_disperse,
+            airburst_short,
+        })
     }
 
     /// Takes the newest map, gun, targets and shell from the map and loading pipelines; solves
@@ -2069,7 +2153,7 @@ impl FireControl {
                 if s.high_airburst {
                     notes.push("high arc airbursts short (> 2880 m path)".to_owned());
                 }
-                let switched = s.plan.is_some_and(|p| p.high_chosen && p.auto && (p.low_blocked.is_some() || p.low_no_disperse));
+                let switched = s.plan.is_some_and(|p| p.high_chosen && p.auto && (p.low_blocked.is_some() || p.low_hint.is_some() || p.low_no_disperse));
                 if notes.is_empty() { String::new() } else { format!("  ({}{})", notes.join(", "), if switched { ", switched to the high arc" } else { "" }) }
             };
             let _ = writeln!(out, "  {mark} {name:<6} range {:7.1} m  height {:+6.1} m  azimuth {:6.2}°{arcs}{terrain}", s.distance_m, s.height_m, s.azimuth);
@@ -2125,6 +2209,22 @@ mod tests {
         loaded.low_hint = Some(150.0);
         fire.rows[0].1.stopped = Some(loaded);
         assert!(fire.guides_high("A", &fire.rows[0].1));
+    }
+
+    #[test]
+    fn pre_shot_preview_summary_includes_warnings() {
+        let preview = PreShotPreview {
+            landing: Some(Prediction { map: (0.5, 0.5), distance_m: 620.0, time_s: 12.0, half_width_m: None, stop: None }),
+            lands_on: "water",
+            target_error_m: Some(18.0),
+            near: Some(route::NearObstacle { x_m: 42.0, kind: mtc_maps::world::ThingKind::House, clearance_m: -0.8, solid: true }),
+            no_disperse: true,
+            airburst_short: true,
+        };
+        assert_eq!(
+            preview.summary_line(),
+            "water 620 m · off 18 m · near house 42 m out (clips 0.8 m below top) · NO DISPERSE · AIRBURST SHORT"
+        );
     }
 
     use super::*;
