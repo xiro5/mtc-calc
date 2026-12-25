@@ -17,15 +17,59 @@ pub fn enable_per_monitor_dpi_awareness() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
-/// The open Roblox player window, wherever the player is installed.
+/// Picks the best candidate index from client areas: the largest positive area, or the first
+/// candidate if all are zero-sized (for example, while minimized).
+fn select_best_window(areas: &[i64]) -> Option<usize> {
+    if areas.is_empty() {
+        return None;
+    }
+    areas
+        .iter()
+        .enumerate()
+        .filter(|(_, area)| **area > 0)
+        .max_by_key(|(_, area)| **area)
+        .map(|(i, _)| i)
+        .or(Some(0))
+}
+
+fn window_client_area(window: &Window) -> i64 {
+    let mut rect = RECT::default();
+    if unsafe { GetClientRect(HWND(window.as_raw_hwnd()), &mut rect) }.is_err() {
+        return 0;
+    }
+    i64::from((rect.right - rect.left).max(0)) * i64::from((rect.bottom - rect.top).max(0))
+}
+
+/// The open Roblox player window, wherever the player is installed. When multiple top-level
+/// windows belong to `RobloxPlayerBeta.exe` (for example a hidden or splash helper window), the
+/// one with the largest non-empty client area is chosen.
 pub fn find_roblox() -> Option<Window> {
-    Window::enumerate().ok()?.into_iter().find(|window| {
-        window
-            .process_id()
-            .ok()
-            .and_then(|pid| process_file_name(pid).ok())
-            .is_some_and(|name| name.eq_ignore_ascii_case(ROBLOX_PROCESS))
-    })
+    let candidates: Vec<Window> = Window::enumerate()
+        .ok()?
+        .into_iter()
+        .filter(|window| {
+            window
+                .process_id()
+                .ok()
+                .and_then(|pid| process_file_name(pid).ok())
+                .is_some_and(|name| name.eq_ignore_ascii_case(ROBLOX_PROCESS))
+        })
+        .collect();
+    let areas: Vec<i64> = candidates.iter().map(window_client_area).collect();
+    let best = select_best_window(&areas)?;
+    candidates.into_iter().nth(best)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_best_window;
+
+    #[test]
+    fn select_best_window_prefers_largest_visible_over_helper() {
+        assert_eq!(select_best_window(&[]), None);
+        assert_eq!(select_best_window(&[0, 1920 * 1080, 300 * 200]), Some(1));
+        assert_eq!(select_best_window(&[0, 0]), Some(0));
+    }
 }
 
 /// A process's executable file name, from the path Windows keeps for it. Needs only the least
