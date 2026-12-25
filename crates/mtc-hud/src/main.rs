@@ -3903,6 +3903,14 @@ fn main() {
                             log::info!("HDR {} on the game's display: the capture starts again", if now.is_some_and(|n| n.0) { "came on" } else { "went off" });
                             break;
                         }
+                        if !picker {
+                            if let Some(other) = find_roblox() {
+                                if other.as_raw_hwnd() != window.as_raw_hwnd() {
+                                    log::info!("Capture: Roblox window changed, reattaching to the active game window");
+                                    break;
+                                }
+                            }
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
