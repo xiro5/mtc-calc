@@ -1,0 +1,27 @@
+# Prueba y compila MTC-Calculator.exe en tu fork (pestaña Actions > Mi build > Run workflow).
+name: Mi build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Rust
+        shell: pwsh
+        run: |
+          $toolchain = (Select-String -Path tools/build/package.py -Pattern '^TOOLCHAIN = "(.+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $toolchain --profile minimal
+          "RUSTUP_TOOLCHAIN=$toolchain" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Pruebas
+        run: cargo test --release --locked
+      - name: Compilar
+        run: python -I tools/build/package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MTC-Calculator
+          path: dist/MTC-Calculator.exe

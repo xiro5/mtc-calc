@@ -432,17 +432,17 @@ pub fn outside(range: Option<(f64, f64)>, elevation: f64) -> bool {
     range.is_some_and(|(lo, hi)| elevation < lo - RANGE_SLACK_DEG || elevation > hi + RANGE_SLACK_DEG)
 }
 
-/// How much speaks against an arc, the less the better: 0 clear and dispersing, 1 clear but does
-/// not disperse, 2 and 3 the ground stops it, 4 to 7 the same where the gun cannot be laid to it,
-/// 8 no arc.
-fn drawback(range: Option<(f64, f64)>, arc: Option<Arc>, stopped: bool, no_disperse: bool) -> u8 {
-    arc.map_or(8, |a| 4 * u8::from(outside(range, a.elevation)) + 2 * u8::from(stopped) + u8::from(no_disperse))
+/// How much speaks against an arc, the less the better. Weights: 8 the gun cannot be laid to it,
+/// 4 the ground or a building stops it, 2 something may stop it (a tree or small house), 1 a
+/// cluster shell does not disperse on it; 16 no arc.
+fn drawback(range: Option<(f64, f64)>, arc: Option<Arc>, stopped: bool, hinted: bool, no_disperse: bool) -> u8 {
+    arc.map_or(16, |a| 8 * u8::from(outside(range, a.elevation)) + 4 * u8::from(stopped) + 2 * u8::from(hinted) + u8::from(no_disperse))
 }
 
 /// Whether the arc taken without the player's choice is the high one: only when less speaks against
 /// it than against the low one.
-fn auto_takes_high(range: Option<(f64, f64)>, low: Option<Arc>, high: Option<Arc>, low_stopped: bool, high_stopped: bool, low_no_disperse: bool, high_no_disperse: bool) -> bool {
-    drawback(range, high, high_stopped, high_no_disperse) < drawback(range, low, low_stopped, low_no_disperse)
+fn auto_takes_high(range: Option<(f64, f64)>, low: Option<Arc>, high: Option<Arc>, low_stopped: bool, high_stopped: bool, low_hinted: bool, high_hinted: bool, low_no_disperse: bool, high_no_disperse: bool) -> bool {
+    drawback(range, high, high_stopped, high_hinted, high_no_disperse) < drawback(range, low, low_stopped, low_hinted, low_no_disperse)
 }
 
 /// What the last computation was made from.
@@ -1254,7 +1254,7 @@ impl FireControl {
     fn auto_high(&self) -> Option<bool> {
         let (_, s) = self.selected()?;
         Some(match s.plan {
-            Some(p) => auto_takes_high(self.elevation_range, p.low, p.high, p.low_blocked.is_some(), p.high_blocked.is_some(), p.low_no_disperse, p.high_no_disperse),
+            Some(p) => auto_takes_high(self.elevation_range, p.low, p.high, p.low_blocked.is_some(), p.high_blocked.is_some(), p.low_hint.is_some(), p.high_hint.is_some(), p.low_no_disperse, p.high_no_disperse),
             None => auto_takes_high(self.elevation_range, s.low, s.high, false, false, self.loaded_no_disperse(s.low), self.loaded_no_disperse(s.high)),
         })
     }
@@ -1723,9 +1723,9 @@ impl FireControl {
         // laid to, or a cluster shell disperses only on it); else whichever there is. Narrower
         // things only give a hint.
         let range = self.elevation_range;
-        let pick = |label: &str, low: Option<Arc>, high: Option<Arc>, low_blocked: bool, high_blocked: bool, low_no_disperse: bool, high_no_disperse: bool| -> Option<(Arc, bool, bool)> {
+        let pick = |label: &str, low: Option<Arc>, high: Option<Arc>, low_blocked: bool, high_blocked: bool, low_hinted: bool, high_hinted: bool, low_no_disperse: bool, high_no_disperse: bool| -> Option<(Arc, bool, bool)> {
             let choice = choices.get(label).copied();
-            let high_first = choice.unwrap_or_else(|| auto_takes_high(range, low, high, low_blocked, high_blocked, low_no_disperse, high_no_disperse));
+            let high_first = choice.unwrap_or_else(|| auto_takes_high(range, low, high, low_blocked, high_blocked, low_hinted, high_hinted, low_no_disperse, high_no_disperse));
             let (first, second) = if high_first { ((high, true), (low, false)) } else { ((low, false), (high, true)) };
             first.0.map(|a| (a, first.1, choice.is_none())).or(second.0.map(|a| (a, second.1, choice.is_none())))
         };
@@ -1745,7 +1745,7 @@ impl FireControl {
                     let (by_low, by_high) = (way(b, low, a.map, distance_m), way(b, high, a.map, distance_m));
                     let no_disperse = |arc: Option<Arc>, w: &Way| arc.is_some_and(|a| b.projectile().disperses(a.elevation, w.stop_t.unwrap_or(a.time_of_flight)) == Some(false));
                     let (low_no_disperse, high_no_disperse) = (no_disperse(low, &by_low), no_disperse(high, &by_high));
-                    let (arc, high_chosen, auto) = pick(&a.label, low, high, by_low.stop.is_some(), by_high.stop.is_some(), low_no_disperse, high_no_disperse)?;
+                    let (arc, high_chosen, auto) = pick(&a.label, low, high, by_low.stop.is_some(), by_high.stop.is_some(), by_low.hint.is_some(), by_high.hint.is_some(), low_no_disperse, high_no_disperse)?;
                     let on_building = if high_chosen { by_high.building } else { by_low.building };
                     let airburst = |arc: Option<Arc>| arc.is_some_and(|arc| time_fuze_airburst_short(shell_pick, b.projectile(), Some(arc), launch.seen(arc.elevation, distance_m, height_m).0));
                     let low_airburst = airburst(low);
@@ -1775,17 +1775,18 @@ impl FireControl {
                 // does not disperse loses to another charge whose arc is in range, clear and
                 // dispersing when chosen automatically; failing that, a clear non-dispersing arc
                 // still beats a stopped one, and a stopped arc within range beats one outside it.
-                // Narrower things never count.
+                // Narrower things count less than terrain, but a clear arc is preferred.
                 let terrain_stops = |p: &PlanCharge| p.blocked().is_some();
-                let score = |p: &PlanCharge| drawback(range, Some(p.arc), terrain_stops(p), p.no_disperse());
+                let score = |p: &PlanCharge| drawback(range, Some(p.arc), terrain_stops(p), if p.high_chosen { p.high_hint.is_some() } else { p.low_hint.is_some() }, p.no_disperse());
                 let clear = |p: &PlanCharge| !p.auto || score(p) == 0;
-                let clear_any = |p: &PlanCharge| !p.auto || score(p) <= 1;
+                let clear_any = |p: &PlanCharge| !p.auto || score(p) <= 3;
                 let laid = |p: &PlanCharge| !p.auto || !outside(range, p.arc.elevation);
                 let (plan, stopped_plan) = match &current {
                     Some((own, family)) => {
                         let loaded_plan = if charge_known && (low.is_some() || high.is_some()) { plan_with(own, loaded_charge, low, high, true) } else { None };
                         match loaded_plan {
-                            Some(p) if clear(&p) => (Some(p), None),
+                            // A mere hint (score 2) never costs a reload: only the arc changes within the charge.
+                            Some(p) if !p.auto || matches!(score(&p), 0 | 2) => (Some(p), None),
                             stopped => {
                                 let mut others: Vec<&(ChargeLevel, Shared<Ballistics>)> =
                                     family.iter().filter(|(c, b)| Some(*c) != loaded_charge && b.reaches(to_d, to_h)).collect();
@@ -2098,6 +2099,12 @@ fn picture_bounds(img: &mtc_maps::RgbaImage) -> [f64; 4] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_hinted_low_arc_gives_way_to_a_clear_high_one() {
+        let a = |e| Some(mtc_ballistics::Arc { elevation: e, time_of_flight: 1.0 });
+        assert!(super::auto_takes_high(None, a(13.0), a(74.0), false, false, true, false, false, false));
+    }
+
     use super::*;
 
     /// The live downloads as the HUD runs them, against a server of the published files (with
@@ -2186,13 +2193,13 @@ mod tests {
     fn the_automatic_arc_keeps_to_the_gun_range() {
         let gun = Some((-3.0, 75.0));
         // Both within range: the low one, the high one only past an obstacle.
-        assert!(!auto_takes_high(gun, arc(5.0), arc(60.0), false, false, false, false));
-        assert!(auto_takes_high(gun, arc(5.0), arc(60.0), true, false, false, false));
+        assert!(!auto_takes_high(gun, arc(5.0), arc(60.0), false, false, false, false, false, false));
+        assert!(auto_takes_high(gun, arc(5.0), arc(60.0), true, false, false, false, false, false));
         // A high arc the gun cannot be laid to is not taken, however the low one fares.
-        assert!(!auto_takes_high(gun, arc(5.0), arc(80.0), true, false, false, false));
-        assert!(auto_takes_high(None, arc(5.0), arc(80.0), true, false, false, false));
+        assert!(!auto_takes_high(gun, arc(5.0), arc(80.0), true, false, false, false, false, false));
+        assert!(auto_takes_high(None, arc(5.0), arc(80.0), true, false, false, false, false, false));
         // A low arc below the range of a mortar gives way to the high one.
-        assert!(auto_takes_high(Some((40.0, 85.0)), arc(12.0), arc(78.0), false, false, false, false));
+        assert!(auto_takes_high(Some((40.0, 85.0)), arc(12.0), arc(78.0), false, false, false, false, false, false));
         // The readout's rounding at the ends of the range still counts as within it.
         assert!(!outside(gun, 75.04));
         assert!(outside(gun, 75.2));
@@ -2202,28 +2209,28 @@ mod tests {
     #[test]
     fn a_stopped_arc_within_range_counts_for_more_than_a_clear_one_outside_it() {
         let gun = Some((-3.0, 45.0));
-        assert!(drawback(gun, arc(20.0), true, false) < drawback(gun, arc(60.0), false, false));
-        assert!(drawback(gun, arc(60.0), true, false) < drawback(gun, None, false, false));
+        assert!(drawback(gun, arc(20.0), true, false, false) < drawback(gun, arc(60.0), false, false, false));
+        assert!(drawback(gun, arc(60.0), true, false, false) < drawback(gun, None, false, false, false));
     }
 
     #[test]
     fn a_dispersing_arc_beats_a_non_dispersing_one_which_still_beats_a_blocked_one() {
         let gun = Some((0.0, 75.0));
         // Clear dispersing < clear non-dispersing < blocked dispersing < blocked non-dispersing < out-of-range.
-        let d0 = drawback(gun, arc(10.0), false, false);
-        let d1 = drawback(gun, arc(1.5), false, true);
-        let d2 = drawback(gun, arc(10.0), true, false);
-        let d3 = drawback(gun, arc(1.5), true, true);
-        let d4 = drawback(gun, arc(82.0), false, false);
+        let d0 = drawback(gun, arc(10.0), false, false, false);
+        let d1 = drawback(gun, arc(1.5), false, false, true);
+        let d2 = drawback(gun, arc(10.0), true, false, false);
+        let d3 = drawback(gun, arc(1.5), true, false, true);
+        let d4 = drawback(gun, arc(82.0), false, false, false);
         assert!(d0 < d1 && d1 < d2 && d2 < d3 && d3 < d4, "{d0} {d1} {d2} {d3} {d4}");
         // In-range dispersing high arc replaces a non-dispersing low arc automatically.
-        assert!(auto_takes_high(gun, arc(1.5), arc(65.0), false, false, true, false));
+        assert!(auto_takes_high(gun, arc(1.5), arc(65.0), false, false, false, false, true, false));
         // Out-of-range high arc does not replace a clear non-dispersing low arc.
-        assert!(!auto_takes_high(Some((0.0, 45.0)), arc(1.5), arc(82.0), false, false, true, false));
+        assert!(!auto_takes_high(Some((0.0, 45.0)), arc(1.5), arc(82.0), false, false, false, false, true, false));
         // Blocked dispersing high arc does not replace a clear non-dispersing low arc.
-        assert!(!auto_takes_high(gun, arc(1.5), arc(65.0), false, true, true, false));
+        assert!(!auto_takes_high(gun, arc(1.5), arc(65.0), false, true, false, false, true, false));
         // When both arcs are clear and non-dispersing, keep the low one.
-        assert!(!auto_takes_high(gun, arc(1.5), arc(65.0), false, false, true, true));
+        assert!(!auto_takes_high(gun, arc(1.5), arc(65.0), false, false, false, false, true, true));
     }
 
     #[test]
