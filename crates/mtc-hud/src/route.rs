@@ -141,6 +141,73 @@ pub fn may(line: &Line, path: &[(f64, f64)], until: f64, planned_at: Option<f64>
     Some(May { x_m: first.along, kind: line.world.model(first.object).kind, gap_m: first.gap })
 }
 
+/// Closest obstacle inside the ignored near-muzzle zone (`FROM_M` / `MAY_FROM_M`) along a path:
+/// its distance, kind, and vertical clearance (`path_y - top_y`, negative if the path clips it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NearObstacle {
+    pub x_m: f64,
+    pub kind: ThingKind,
+    pub clearance_m: f64,
+    /// `true` for indestructible things inside `FROM_M`, `false` for destructible ones inside `MAY_FROM_M`.
+    pub solid: bool,
+}
+
+/// Finds the obstacle inside the ignored near-muzzle zone (`0..FROM_M` for solid things,
+/// `0..MAY_FROM_M` for destructible things) with the smallest vertical clearance (when within 10 m
+/// above the top or below it). Informational only; does not block a shot.
+pub fn near_obstacle(line: &Line, path: &[(f64, f64)], planned_at: Option<f64>) -> Option<NearObstacle> {
+    let mut best: Option<NearObstacle> = None;
+    let mut consider = |x_m: f64, top_m: f64, kind: ThingKind, solid: bool| {
+        let Some(y) = height_at(path, x_m) else { return };
+        let clearance_m = y - top_m;
+        if clearance_m > 10.0 {
+            return;
+        }
+        let cand = NearObstacle { x_m, kind, clearance_m, solid };
+        let replace = match best {
+            None => true,
+            Some(cur) => cand.clearance_m < cur.clearance_m || ((cand.clearance_m - cur.clearance_m).abs() < 1e-6 && cand.x_m < cur.x_m),
+        };
+        if replace {
+            best = Some(cand);
+        }
+    };
+    for sec in line.sections(0.0, FROM_M) {
+        let kind = line.world.model(sec.object).kind;
+        if let Some(&(x_m, top_m)) = sec.tops.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+            consider(x_m, top_m, kind, true);
+        }
+    }
+    for b in line.beside(0.0, MAY_FROM_M, reach(planned_at)) {
+        let kind = line.world.model(b.object).kind;
+        consider(b.along, b.top, kind, false);
+    }
+    best
+}
+
+/// Short human-readable note for a near-muzzle obstacle warning.
+pub fn near_note(n: NearObstacle) -> String {
+    let verb = if n.clearance_m < 0.0 {
+        format!("clips {:.1} m below top", -n.clearance_m)
+    } else {
+        format!("clears by {:.1} m", n.clearance_m)
+    };
+    format!("near {} {:.0} m out ({verb})", kind_name(n.kind), n.x_m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn near_note_formats_clearance_and_clip() {
+        let clip = NearObstacle { x_m: 38.0, kind: ThingKind::House, clearance_m: -1.4, solid: true };
+        assert_eq!(near_note(clip), "near house 38 m out (clips 1.4 m below top)");
+        let clear = NearObstacle { x_m: 72.0, kind: ThingKind::Tree, clearance_m: 2.3, solid: false };
+        assert_eq!(near_note(clear), "near tree 72 m out (clears by 2.3 m)");
+    }
+}
+
 fn name_of(kind: ThingKind) -> ThingName {
     match kind {
         ThingKind::Tree => ThingName::Tree,
