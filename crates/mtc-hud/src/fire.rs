@@ -323,6 +323,14 @@ fn beside(gun: (f64, f64), azimuth: f64, right_m: f64, size_m: f64) -> (f64, f64
     (gun.0 + cos * right_m / size_m, gun.1 + sin * right_m / size_m)
 }
 
+/// Line of fire shifted sideways by the launch point's offset while keeping the vertical reference
+/// height at the gun's own floor so ballistics and obstacle checks share the same base height.
+fn gun_line<'a>(world: &'a World, map: &MapInfo, gun: (f64, f64), right_m: f64, azimuth: f64) -> mtc_maps::line::Line<'a> {
+    let mut line = route::line(world, map, beside(gun, azimuth, right_m, map.size_m()), azimuth);
+    line.base_m = world.floor_m(gun.0, gun.1).unwrap_or(0.0);
+    line
+}
+
 /// How strongly a slope shades the view from above (per unit of rise over run), and its colours:
 /// olive ground in the game map's tones, dark green trees that keep some of the relief's light,
 /// pale houses with a darker edge and a shadow to the south-east, grey other things, blue water
@@ -762,7 +770,7 @@ impl FireControl {
         // Not with the charge unknown: which charge flies is not known.
         let (map, pick) = (self.map?, self.shell.as_ref().filter(|p| p.charge_known)?);
         if let Some(world) = self.world() {
-            let line = route::line(&world, map, beside(gun, azimuth, launch.right_m, map.size_m()), azimuth);
+            let line = gun_line(&world, map, gun, launch.right_m, azimuth);
             let projectile = pick.shell.projectile();
             // No further than the map's edge: a landing off the map is none.
             let path = launch.trajectory(&projectile, elevation, line.leaves_m() + 1.0, WORLD_DEEPEST_M);
@@ -808,7 +816,7 @@ impl FireControl {
         let no_disperse = pick.shell.projectile().split().is_some() && footprint.is_none();
         if let Some((world, stop)) = self.world().zip(landing.stop) {
             let projectile = pick.shell.projectile();
-            let line = route::line(&world, map, beside(gun, azimuth, launch.right_m, map.size_m()), azimuth);
+            let line = gun_line(&world, map, gun, launch.right_m, azimuth);
             let mut path = launch.trajectory(&projectile, elevation, stop.x_m, WORLD_DEEPEST_M);
             path.truncate(stop.time_s.mul_add(60.0, 1.0) as usize);
             path.push((stop.x_m, stop.y_m));
@@ -975,7 +983,7 @@ impl FireControl {
             l.is_finite().then_some(l)
         };
         if let Some((world, stop)) = self.world().zip(landing.stop) {
-            let line = route::line(&world, map, beside(gun, azimuth, launch.right_m, map.size_m()), azimuth);
+            let line = gun_line(&world, map, gun, launch.right_m, azimuth);
             let range = |e: f64| launch.landing_range(&projectile, e, stop.y_m);
             let (below, above) = (range(elevation - 0.25), range(elevation + 0.25));
             let path = launch.trajectory(&projectile, elevation, stop.x_m, WORLD_DEEPEST_M);
@@ -1236,7 +1244,10 @@ impl FireControl {
     /// Of the loaded charge's two arcs to a target, whether the strip guides to the high one: the
     /// player's choice, else as the automatic choice would take them.
     fn guides_high(&self, label: &str, s: &Solution) -> bool {
-        self.arcs_chosen.get(label).copied().unwrap_or_else(|| auto_takes_high(self.elevation_range, s.low, s.high, false, false, false, false, self.loaded_no_disperse(s.low), self.loaded_no_disperse(s.high)))
+        self.arcs_chosen.get(label).copied().unwrap_or_else(|| match s.plan.filter(|p| p.loaded).or(s.stopped) {
+            Some(p) => auto_takes_high(self.elevation_range, p.low, p.high, p.low_blocked.is_some(), p.high_blocked.is_some(), p.low_hint.is_some(), p.high_hint.is_some(), p.low_no_disperse, p.high_no_disperse),
+            None => auto_takes_high(self.elevation_range, s.low, s.high, false, false, false, false, self.loaded_no_disperse(s.low), self.loaded_no_disperse(s.high)),
+        })
     }
 
     /// The player picks the low or the high arc for the selected target (a click on a panel): the
@@ -1707,7 +1718,7 @@ impl FireControl {
                 return Way { stop, stop_t, hint: hinted(b, arc, to, d, stop), building, on: (None, None) };
             };
             let azimuth = launch.aim_azimuth(mtc_ballistics::azimuth(gun.0, gun.1, to.0, to.1), d);
-            let line = route::line(world, map, beside(gun, azimuth, launch.right_m, size_m), azimuth);
+            let line = gun_line(world, map, gun, launch.right_m, azimuth);
             let path = launch.trajectory(b.projectile(), a.elevation, d * 1.06, WORLD_DEEPEST_M);
             let short = d - occlusion_margin(d);
             let stop = route::stop(&line, &path, true).filter(|s| s.x_m < short);
@@ -1851,7 +1862,7 @@ impl FireControl {
                 family.iter().find(|(c, _)| Some(*c) == p.charge).map(|(_, b)| b.projectile().clone())
             };
             if let Some(world) = &world {
-                let line = route::line(world, map, beside(gun, s.azimuth, launch.right_m, size_m), s.azimuth);
+                let line = gun_line(world, map, gun, launch.right_m, s.azimuth);
                 let drawn_to = end.max(s.distance_m + STRUCK_ROOM_M);
                 let scenery = route::scenery(&line, drawn_to, drawn_to, Some(s.distance_m));
                 let arc_of = |p: &PlanCharge, high: bool, used: bool| -> Option<ProfileArc> {
@@ -2103,6 +2114,17 @@ mod tests {
     fn a_hinted_low_arc_gives_way_to_a_clear_high_one() {
         let a = |e| Some(mtc_ballistics::Arc { elevation: e, time_of_flight: 1.0 });
         assert!(super::auto_takes_high(None, a(13.0), a(74.0), false, false, true, false, false, false));
+    }
+
+    #[test]
+    fn guides_high_uses_stopped_loaded_plan_hints_and_blocks() {
+        let mut fire = with_target();
+        let mut loaded = fire.rows[0].1.plan.take().expect("plan");
+        loaded.loaded = true;
+        loaded.low_blocked = None;
+        loaded.low_hint = Some(150.0);
+        fire.rows[0].1.stopped = Some(loaded);
+        assert!(fire.guides_high("A", &fire.rows[0].1));
     }
 
     use super::*;
