@@ -28,6 +28,7 @@
   "flight.x_seen": "看到 {0} 个 X",
   "flight.left": "偏左 {0} m",
   "flight.long": "远 {0} m",
+  "flight.preview": "未开火",
   "flight.on_point": "落在预测点",
   "flight.ring_blast": "杀伤 {0} m",
   "flight.ring_kill": "致死 {0} m",

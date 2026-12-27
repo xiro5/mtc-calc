@@ -432,6 +432,18 @@ pub struct ProfileArc {
     pub meets: PathMeets,
 }
 
+/// A shot not fired yet: what the gun is laid for now.
+#[derive(Clone, Debug)]
+pub struct LiveShot {
+    pub gun: (f64, f64),
+    pub reading: (f64, f64),
+    pub seat: Option<CrewSeat>,
+    pub mounted: bool,
+    pub weapon: String,
+    pub shell: String,
+    pub landing: Prediction,
+}
+
 /// What a prediction was made from: map, gun, mount/seat, weapon/shell, charge certainty, data state, and readout.
 #[derive(Clone, Debug, PartialEq)]
 struct PredictionKey {
@@ -798,6 +810,12 @@ impl FireControl {
         }
         self.prediction = self.landing_from(key.gun, key.reading, key.seat, Some(key.mounted)).filter(|p| p.distance_m >= PRED_MIN_M);
         self.predicted_for = Some(key);
+    }
+
+    /// The shot the current prediction was made for, for the panel's live card.
+    pub fn live_shot(&self) -> Option<LiveShot> {
+        let (key, landing) = (self.predicted_for.as_ref()?, self.prediction?);
+        Some(LiveShot { gun: key.gun, reading: key.reading, seat: key.seat, mounted: key.mounted, weapon: key.weapon.clone(), shell: key.shell.clone(), landing })
     }
 
     /// Where the loaded shell lands fired from `gun` (normalised map coordinates) at `reading`

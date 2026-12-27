@@ -28,6 +28,7 @@
   "flight.x_seen": "{0} X seen",
   "flight.left": "{0} m left",
   "flight.long": "{0} m long",
+  "flight.preview": "Not fired",
   "flight.on_point": "On the predicted point",
   "flight.ring_blast": "Blast {0} m",
   "flight.ring_kill": "Kill {0} m",

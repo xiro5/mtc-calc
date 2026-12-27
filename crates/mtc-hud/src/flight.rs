@@ -28,6 +28,11 @@ const UNSEEN_AFTER_MS: f64 = 2_500.0;
 /// with its results row to read, longer.
 const KEEP: Duration = Duration::from_secs(3);
 const KEEP_GROUP: Duration = Duration::from_secs(6);
+/// The live card (the shot not fired yet) is made again at most this often, and only once the aim
+/// moved this far (degrees) or its landing this far (m).
+const LIVE_EVERY: Duration = Duration::from_millis(200);
+const LIVE_MOVED_DEG: f64 = 0.05;
+const LIVE_MOVED_M: f64 = 1.0;
 /// The view from above: its pixels (enough for the panel's scale up to 2), its reach each way as a
 /// share of the blast reach, and how far it widens to take in Xs that came down outside it.
 const TOP_SIDE: usize = 256;
@@ -69,7 +74,11 @@ struct Card {
     shells: Vec<Entry>,
     /// When the last of its shots was down.
     done_at: Option<Instant>,
-    /// Gone from the panel; kept while it is the last group, to come back if the group goes on.
+    /// What it was fired (or is laid) at: elevation and azimuth.
+    aim: (f64, f64),
+    /// Not fired yet.
+    preview: bool,
+    /// Gone from the panel; the last group's card stays.
     hidden: bool,
     top: Option<FlightTopView>,
     /// On a map of our own data: it stops short of what it was fired at, and whether it comes down
@@ -113,6 +122,9 @@ impl Card {
 #[derive(Default)]
 pub struct FlightBoard {
     cards: Vec<Card>,
+    /// The shot not fired yet, shown in place of the cards once the last shot's result was read.
+    live: Option<Card>,
+    live_made: Option<Instant>,
     /// The last shot taken (shots are numbered from 1 on each map).
     last_n: u32,
     map: Option<String>,
@@ -135,10 +147,11 @@ impl FlightBoard {
         if view == self.view {
             return;
         }
+        self.live = None;
         self.view = view;
         for i in 0..self.cards.len() {
             let (map, view_m) = (self.cards[i].map, self.cards[i].view_m());
-            let top = self.top_view(fire, map, view_m);
+            let top = self.top_view(fire, map, view_m, true);
             self.cards[i].top = top;
         }
     }
@@ -152,6 +165,7 @@ impl FlightBoard {
         let map = fire.map().map(|m| m.id.clone());
         if map != self.map {
             self.cards.clear();
+            self.live = None;
             self.last_n = 0;
             self.map = map;
         }
@@ -197,12 +211,14 @@ impl FlightBoard {
                         hit_m: shot.path.objects.flatten(),
                         shells: vec![entry],
                         done_at: None,
+                        aim: reading,
+                        preview: false,
                         hidden: false,
                         top: None,
                         blocked,
                         under_water,
                     };
-                    card.top = self.top_view(fire, card.map, card.view_m());
+                    card.top = self.top_view(fire, card.map, card.view_m(), true);
                     self.cards.push(card);
                 }
             }
@@ -237,11 +253,13 @@ impl FlightBoard {
             // An X outside the view from above widens it.
             if landed_now && card.top.as_ref().is_some_and(|t| f64::from(t.view_m) < card.view_m() - 0.5) {
                 let (map, view_m) = (self.cards[i].map, self.cards[i].view_m());
-                let top = self.top_view(fire, map, view_m);
+                let top = self.top_view(fire, map, view_m, true);
                 self.cards[i].top = top;
             }
         }
-        for card in &mut self.cards {
+        // The last group's card stays up until another shot or a new aim takes its place.
+        let older = self.cards.len().saturating_sub(1);
+        for card in self.cards.iter_mut().take(older) {
             if card.done_at.is_some_and(|at| now.saturating_duration_since(at) >= card.keep()) {
                 card.hidden = true;
             }
@@ -254,11 +272,62 @@ impl FlightBoard {
             i += 1;
             keep
         });
+        self.update_live(fire, now);
+    }
+
+    /// The card of the shot not fired yet: none while a shell flies, while the last shot's result
+    /// is still fresh, or while the gun is laid as it was fired.
+    fn update_live(&mut self, fire: &FireControl, now: Instant) {
+        let last = self.cards.last();
+        let fresh = last.is_some_and(|c| c.done_at.is_none_or(|at| now.saturating_duration_since(at) < c.keep()));
+        let Some(shot) = fire.live_shot().filter(|_| !fresh) else {
+            self.live = None;
+            return;
+        };
+        let aim = (shot.reading.0, shot.reading.1, shot.landing.distance_m);
+        let same = |c: &Card| same_aim((c.aim.0, c.aim.1, c.path.distance_m), aim);
+        // A card on an own map ends where the path stops, which is the prediction's distance too.
+        if last.is_some_and(same) {
+            self.live = None;
+            return;
+        }
+        if self.live.as_ref().is_some_and(same) || self.live_made.is_some_and(|at| now.saturating_duration_since(at) < LIVE_EVERY) {
+            return;
+        }
+        self.live_made = Some(now);
+        let mounted = Some(shot.mounted);
+        let Some(path) = fire.flight_path(shot.gun, shot.reading, &shot.landing, shot.seat, mounted) else {
+            self.live = None;
+            return;
+        };
+        let (blocked, under_water) = path.scene.as_ref().map_or((false, false), |(scenery, meets)| {
+            let target = fire.selected().map(|(_, s)| (s.distance_m, s.azimuth));
+            (blocked(&path, meets, shot.reading.1, target), under_water(scenery, &path))
+        });
+        let hit_m = fire.shot_path(shot.gun, shot.reading, &shot.landing, shot.seat, mounted).objects.flatten();
+        let mut card = Card {
+            weapon: Some(shot.weapon),
+            shell: Some(shot.shell),
+            map: shot.landing.map,
+            azimuth: shot.reading.1,
+            path,
+            hit_m,
+            shells: Vec::new(),
+            done_at: None,
+            aim: shot.reading,
+            preview: true,
+            hidden: false,
+            top: None,
+            blocked,
+            under_water,
+        };
+        card.top = self.top_view(fire, card.map, card.view_m(), false);
+        self.live = Some(card);
     }
 
     /// The card's view from above as the setting wants it: drawn from the map's layers, or cut
     /// from the game's map picture; none when it is off.
-    fn top_view(&mut self, fire: &FireControl, centre: (f64, f64), view_m: f64) -> Option<FlightTopView> {
+    fn top_view(&mut self, fire: &FireControl, centre: (f64, f64), view_m: f64, log: bool) -> Option<FlightTopView> {
         let started = Instant::now();
         let bgra = match self.view {
             FlightView::Off => return None,
@@ -274,14 +343,19 @@ impl FlightBoard {
             }
         };
         self.tops += 1;
-        log::info!("Flight panel: view from above ({:?}) {:.0} m each way in {:.1} ms", self.view, view_m, started.elapsed().as_secs_f64() * 1000.0);
+        if log {
+            log::info!("Flight panel: view from above ({:?}) {:.0} m each way in {:.1} ms", self.view, view_m, started.elapsed().as_secs_f64() * 1000.0);
+        }
         Some(FlightTopView { id: self.tops, side: TOP_SIDE as u32, view_m: view_m as f32, bgra: Arc::new(bgra) })
     }
 
     /// The panel under the minimap of the layout `placement` (screen offset `offset`), its cards
     /// folded or not; `None` without cards.
     pub fn state(&self, placement: &Placement, offset: (i32, i32), folded: bool) -> Option<FlightState> {
-        let cards: Vec<FlightCard> = self.cards.iter().filter(|c| !c.hidden).map(|c| card_view(c, !self.bare)).collect();
+        let cards: Vec<FlightCard> = match &self.live {
+            Some(live) => vec![card_view(live, !self.bare)],
+            None => self.cards.iter().filter(|c| !c.hidden).map(|c| card_view(c, !self.bare)).collect(),
+        };
         if cards.is_empty() {
             return None;
         }
@@ -393,6 +467,7 @@ fn card_view(c: &Card, scenery: bool) -> FlightCard {
     FlightCard {
         distance_m: c.path.distance_m as f32,
         landing_m: c.path.landing_m as f32,
+        preview: c.preview,
         charge: c.path.charge.map(|level| (charge_name(level), charge_index(level))),
         kind: Some(c.path.kind.clone()),
         ground: c.path.ground.iter().copied().map(pair).collect(),
@@ -425,9 +500,22 @@ fn card_view(c: &Card, scenery: bool) -> FlightCard {
     }
 }
 
+/// Whether two aims (elevation, azimuth, landing distance) are the same shot.
+fn same_aim(a: (f64, f64, f64), b: (f64, f64, f64)) -> bool {
+    let turn = ((a.1 - b.1 + 540.0) % 360.0 - 180.0).abs();
+    (a.0 - b.0).abs() < LIVE_MOVED_DEG && turn < LIVE_MOVED_DEG && (a.2 - b.2).abs() < LIVE_MOVED_M
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_aim_allows_the_readouts_wobble_and_wraps_north() {
+        assert!(same_aim((10.0, 359.99, 900.0), (10.02, 0.01, 900.5)));
+        assert!(!same_aim((10.0, 90.0, 900.0), (10.2, 90.0, 900.0)));
+        assert!(!same_aim((10.0, 90.0, 900.0), (10.0, 90.0, 1200.0)));
+    }
 
     #[test]
     fn offsets_go_along_and_across_the_line_of_fire() {

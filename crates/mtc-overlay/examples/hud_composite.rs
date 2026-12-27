@@ -424,6 +424,7 @@ fn sample_card(kind: &str, distance: f32, v: f32, high: bool, charge: Option<(&s
     let (path, time_s) = sample_path(v, distance, high, &ground);
     let landing = path.last().copied().unwrap_or((distance, 0.0));
     mtc_overlay::FlightCard {
+        preview: false,
         distance_m: landing.0,
         landing_m: landing.1,
         charge: charge.map(|(n, i)| (n.to_owned(), i)),

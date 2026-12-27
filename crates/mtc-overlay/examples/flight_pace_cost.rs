@@ -39,6 +39,7 @@ fn card(distance: f32, time_s: f32, peak: f32, fired_at: Instant) -> FlightCard 
         })
         .collect();
     FlightCard {
+        preview: false,
         distance_m: distance,
         landing_m: 0.0,
         charge: Some(("Medium".to_owned(), 1)),

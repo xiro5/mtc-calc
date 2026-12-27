@@ -122,6 +122,8 @@ pub struct FlightState {
 /// One group of shots: fired one after another with the same shell at one spot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlightCard {
+    /// Not fired yet: what the gun is laid for now.
+    pub preview: bool,
     /// Where it comes down: m from the gun, and the ground there above the gun's (m).
     pub distance_m: f32,
     pub landing_m: f32,
@@ -799,7 +801,9 @@ impl FlightWindow {
         // How it came down, on the right once all are down: a group says how many Xs were seen
         // (its results row says the rest).
         let result = (flying == 0).then(|| {
-            if n > 1 {
+            if c.preview {
+                (t("flight.preview").to_owned(), p.amber)
+            } else if n > 1 {
                 (tf("flight.x_seen", &[&seen.to_string()]), p.white)
             } else if let Some(Landing::Seen { along_m, across_m, m_per_px, .. }) = c.shells.first().map(|sh| sh.landed) {
                 (miss_text(along_m, across_m, m_per_px), p.white)
@@ -878,7 +882,7 @@ impl FlightWindow {
                 // over it as it goes); once all are down, solid and a little dimmer.
                 let all: Vec<(f32, f32)> = g.points(c).iter().map(|&(_, q)| q).collect();
                 if all.len() >= 2 {
-                    if c.flying().next().is_some() {
+                    if c.preview || c.flying().next().is_some() {
                         s.dashed_polyline(&all, D2D1_COLOR_F { a: 0.5, ..colour }, 1.5, (6.0, 5.0))?;
                     } else {
                         s.polyline(&all, D2D1_COLOR_F { a: 0.7, ..colour }, 2.0)?;
@@ -997,7 +1001,7 @@ impl FlightWindow {
             // Dark under the path where it crosses what stands there.
             if screen.len() >= 2 {
                 s.polyline(&screen, rgba(INK.0, INK.1, INK.2, 0.6), 4.0)?;
-                if c.flying().next().is_some() {
+                if c.preview || c.flying().next().is_some() {
                     s.dashed_polyline(&screen, D2D1_COLOR_F { a: 0.55, ..colour_of }, 1.5, (6.0, 5.0))?;
                 } else {
                     s.polyline(&screen, D2D1_COLOR_F { a: 0.8, ..colour_of }, 2.0)?;
@@ -1289,6 +1293,7 @@ impl FlightWindow {
 /// What a card's kept bitmap was drawn from: everything but the shells' launch times.
 #[derive(Clone, Debug, PartialEq)]
 struct StillKey {
+    preview: bool,
     distance_m: f32,
     landing_m: f32,
     charge: Option<(String, u8)>,
@@ -1315,6 +1320,7 @@ struct StillKey {
 impl StillKey {
     fn of(c: &FlightCard, scale: f32, folded: bool, view: bool, language: crate::lang::Language) -> Self {
         Self {
+            preview: c.preview,
             distance_m: c.distance_m,
             landing_m: c.landing_m,
             charge: c.charge.clone(),
@@ -1451,6 +1457,7 @@ mod tests {
     fn card(landed: &[Landing]) -> FlightCard {
         let now = Instant::now();
         FlightCard {
+            preview: false,
             distance_m: 1000.0,
             landing_m: 0.0,
             charge: None,
