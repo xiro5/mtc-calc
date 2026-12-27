@@ -770,7 +770,7 @@ impl SettingsWindow {
         // The language, each named in itself, left of the close cross.
         let languages: Vec<(&str, bool, PanelAction)> =
             crate::lang::Language::ALL.iter().map(|&l| (l.name(), crate::lang::language() == l, PanelAction::Set(Setting::Language(l)))).collect();
-        let cell_w = 110.0;
+        let cell_w = 90.0;
         self.cells(w - HEADER_H - 12.0 - cell_w * languages.len() as f32, HEADER_H / 2.0, cell_w, &languages, false)?;
         let close = rect(w - HEADER_H, 0.0, w, HEADER_H);
         if self.hovered(&close) {

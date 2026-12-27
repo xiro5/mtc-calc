@@ -14,10 +14,11 @@ pub enum Language {
     #[default]
     English,
     Chinese,
+    Spanish,
 }
 
 impl Language {
-    pub const ALL: [Language; 2] = [Language::English, Language::Chinese];
+    pub const ALL: [Language; 3] = [Language::English, Language::Chinese, Language::Spanish];
 
     /// The language's own name, as its speakers write it.
     pub fn name(self) -> &'static str {
@@ -28,14 +29,20 @@ impl Language {
         match self {
             Language::English => &ENGLISH,
             Language::Chinese => &CHINESE,
+            Language::Spanish => &SPANISH,
         }
     }
 
-    /// The language Windows shows its own text in: Chinese for any Chinese, else English.
+    /// The language Windows shows its own text in: Chinese for any Chinese, Spanish for any
+    /// Spanish, else English.
     pub fn of_windows() -> Self {
         let id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
         // The primary language of a LANGID: its low 10 bits (Chinese is 0x04).
-        if id & 0x3ff == 0x04 { Language::Chinese } else { Language::English }
+        match id & 0x3ff {
+            0x04 => Language::Chinese,
+            0x0a => Language::Spanish,
+            _ => Language::English,
+        }
     }
 }
 
@@ -48,13 +55,15 @@ fn table(json: &'static str) -> HashMap<&'static str, &'static str> {
 
 static ENGLISH: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| table(include_str!("../lang/en.json")));
 static CHINESE: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| table(include_str!("../lang/zh-CN.json")));
+static SPANISH: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| table(include_str!("../lang/es.json")));
 
 pub fn set_language(language: Language) {
     CURRENT.store(language as u8, Ordering::Relaxed);
 }
 
 pub fn language() -> Language {
-    if CURRENT.load(Ordering::Relaxed) == Language::Chinese as u8 { Language::Chinese } else { Language::English }
+    let current = CURRENT.load(Ordering::Relaxed);
+    Language::ALL.into_iter().find(|&l| l as u8 == current).unwrap_or_default()
 }
 
 /// The text for `key` in the current language (English where the translation lacks it; the key
@@ -63,6 +72,7 @@ pub fn t(key: &str) -> &'static str {
     let english = || ENGLISH.get(key).copied();
     let text = match language() {
         Language::Chinese => CHINESE.get(key).copied().or_else(english),
+        Language::Spanish => SPANISH.get(key).copied().or_else(english),
         Language::English => english(),
     };
     text.unwrap_or_else(|| Box::leak(key.to_owned().into_boxed_str()))
@@ -124,6 +134,7 @@ mod tests {
     fn languages_are_named_in_themselves() {
         assert_eq!(Language::English.name(), "English");
         assert_eq!(Language::Chinese.name(), "\u{4e2d}\u{6587}");
+        assert_eq!(Language::Spanish.name(), "Espa\u{f1}ol");
     }
 
     #[test]
