@@ -8,11 +8,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mtc_overlay::{CardScene, FlightCard, FlightShell, FlightState, FlightTopView, FlightView, Landing, ObstacleKind, PathMeets, ProfileObstacle, Scenery, ThingName, Zone};
+use mtc_overlay::{OtherArc, CardScene, FlightCard, FlightShell, FlightState, FlightTopView, FlightView, Landing, ObstacleKind, PathMeets, ProfileObstacle, Scenery, ThingName, Zone};
 use mtc_vision::layout::Placement;
 use mtc_vision::map::{MapTransform, MapView};
 
-use crate::fire::{FireControl, FlightPath, Kind};
+use crate::fire::{FireControl, FlightPath, Kind, OtherShot};
 use crate::marks::{charge_index, charge_name};
 use crate::shots::{self, Shot, ShotLog};
 
@@ -78,6 +78,8 @@ struct Card {
     aim: (f64, f64),
     /// Not fired yet.
     preview: bool,
+    /// The other arc onto the same point.
+    other: Option<OtherShot>,
     /// Gone from the panel; the last group's card stays.
     hidden: bool,
     top: Option<FlightTopView>,
@@ -202,7 +204,9 @@ impl FlightBoard {
                         (blocked(&path, meets, reading.1, target), under_water(scenery, &path))
                     });
                     self.cards.retain(|c| !c.hidden);
+                    let other = other_arc(fire, gun.map, reading, &path, blocked, crate::fire::crew_seat(shot.gun_seat), gun.mounted);
                     let mut card = Card {
+                        other,
                         weapon: shot.weapon.clone(),
                         shell: shot.shell.clone(),
                         map: predicted.map,
@@ -305,7 +309,9 @@ impl FlightBoard {
             (blocked(&path, meets, shot.reading.1, target), under_water(scenery, &path))
         });
         let hit_m = fire.shot_path(shot.gun, shot.reading, &shot.landing, shot.seat, mounted).objects.flatten();
+        let other = other_arc(fire, shot.gun, shot.reading, &path, blocked, shot.seat, shot.mounted);
         let mut card = Card {
+            other,
             weapon: Some(shot.weapon),
             shell: Some(shot.shell),
             map: shot.landing.map,
@@ -468,6 +474,7 @@ fn card_view(c: &Card, scenery: bool) -> FlightCard {
         distance_m: c.path.distance_m as f32,
         landing_m: c.path.landing_m as f32,
         preview: c.preview,
+        other: c.other.as_ref().map(|o| OtherArc { elevation: o.elevation as f32, path: o.path.iter().copied().map(pair).collect(), stops_m: o.stops_m.map(|m| m as f32) }),
         charge: c.path.charge.map(|level| (charge_name(level), charge_index(level))),
         kind: Some(c.path.kind.clone()),
         ground: c.path.ground.iter().copied().map(pair).collect(),
@@ -498,6 +505,18 @@ fn card_view(c: &Card, scenery: bool) -> FlightCard {
         scene: c.path.scene.as_ref().map(|(line, meets)| CardScene { scenery: line.clone(), meets: meets.clone(), blocked: c.blocked, under_water: c.under_water, quiet: scenery }),
         shells: c.shells.iter().map(|e| FlightShell { fired_at: e.fired_at, time_s: e.time_s, landed: e.landed, offset_m: (e.offset_m.0 as f32, e.offset_m.1 as f32), window_s: e.window_s }).collect(),
     }
+}
+
+/// The other arc onto what the shot was meant for: the selected target when the line of fire
+/// is on it, else where it lands, unless it is stopped short (what was meant is then unknown).
+fn other_arc(fire: &FireControl, gun: (f64, f64), reading: (f64, f64), path: &FlightPath, blocked: bool, seat: Option<mtc_ammo::CrewSeat>, mounted: bool) -> Option<OtherShot> {
+    let target = fire.selected().map(|(_, s)| s).filter(|s| ((reading.1 - s.azimuth + 540.0) % 360.0 - 180.0).abs() < SAME_LINE_DEG);
+    let goal = match target {
+        Some(s) => (s.distance_m, s.height_m),
+        None if !blocked => (path.distance_m, path.landing_m),
+        None => return None,
+    };
+    fire.other_arc(gun, reading, goal, seat, Some(mounted))
 }
 
 /// Whether two aims (elevation, azimuth, landing distance) are the same shot.

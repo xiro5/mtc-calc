@@ -119,9 +119,20 @@ pub struct FlightState {
     pub cards: Vec<FlightCard>,
 }
 
+/// The arc not laid: its elevation, its path (as `FlightCard::path`), and where it is stopped
+/// short (m from the gun).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OtherArc {
+    pub elevation: f32,
+    pub path: Vec<(f32, f32)>,
+    pub stops_m: Option<f32>,
+}
+
 /// One group of shots: fired one after another with the same shell at one spot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlightCard {
+    /// The other arc onto the same point, when the gun can be laid to it.
+    pub other: Option<OtherArc>,
     /// Not fired yet: what the gun is laid for now.
     pub preview: bool,
     /// Where it comes down: m from the gun, and the ground there above the gun's (m).
@@ -185,7 +196,12 @@ impl CardScene {
     fn says(&self) -> Option<(String, D2D1_COLOR_F)> {
         let at = |x: f32| crate::plan::thousands(f64::from(x));
         if let Some(stop) = self.meets.stop.filter(|_| self.blocked) {
-            return Some((tf("terrain.hits_thing", &[&scenery::words(stop.name).1, &at(stop.x_m)]), colour(scenery::BLOCK, 1.0)));
+            let mut text = tf("terrain.hits_thing", &[&scenery::words(stop.name).1, &at(stop.x_m)]);
+            let roof = stop.section.and_then(|i| self.scenery.sections.get(i)).map(|s| s.tops.iter().map(|t| t.1).fold(f32::MIN, f32::max));
+            if let Some(under) = roof.map(|top| top - stop.y_m).filter(|&under| under >= 0.5) {
+                text = format!("{text} · {}", tf("flight.under_roof", &[&format!("{:.0}", under.ceil())]));
+            }
+            return Some((text, colour(scenery::BLOCK, 1.0)));
         }
         if let Some(t) = self.meets.may.first().and_then(|&i| self.scenery.things.get(i)) {
             return Some((tf("terrain.may_hit_thing", &[&scenery::words(t.name).1, &at(t.along_m)]), colour(scenery::MAY, 1.0)));
@@ -898,6 +914,7 @@ impl FlightWindow {
                 self.txt(t("flight.no_disperse"), &self.fonts.says, PAD + 8.0, PROFILE_RIGHT, HEADER_H + BODY_H - 13.0, p.amber);
             }
         }
+        self.other_arc(c, &g)?;
         // The Xs where the game drew them along the line, in its yellow; past the frame an arrow.
         // One on a point where something stops the shell for certain is marked by the cross there.
         let ground = c.scene.as_ref().map_or(&c.ground, |scene| &scene.scenery.ground);
@@ -954,6 +971,32 @@ impl FlightWindow {
                 x += self.width(text, &f.footer)?;
             }
         }
+        Ok(())
+    }
+
+    /// The arc not laid, dotted: pale when it gets there, red to where it is stopped; its words
+    /// at the profile's top left.
+    fn other_arc(&self, c: &FlightCard, g: &Frame) -> windows::core::Result<()> {
+        let Some(other) = &c.other else { return Ok(()) };
+        let p = palette();
+        let s = &self.surface;
+        let tone = if other.stops_m.is_some() { rgba(KILL_COLOUR.0, KILL_COLOUR.1, KILL_COLOUR.2, 0.9) } else { rgba(235, 238, 228, 0.75) };
+        let mut points: Vec<(f32, f32)> = Vec::new();
+        for &(x, h) in &other.path {
+            let q = (g.x(x), g.y(h));
+            if points.last().is_none_or(|l| (q.0 - l.0).hypot(q.1 - l.1) >= 1.0) {
+                points.push(q);
+            }
+        }
+        if points.len() >= 2 {
+            s.clipped(rect(g.left - 6.0, HEADER_H, g.right + 6.0, g.bottom + 1.0), || s.dashed_polyline(&points, tone, 1.3, (2.0, 4.0)))?;
+        }
+        let angle = format!("{:.1}", other.elevation);
+        let text = match other.stops_m {
+            Some(at) => tf("flight.other_blocked", &[&angle, &format!("{at:.0}")]),
+            None => tf("flight.other_clear", &[&angle]),
+        };
+        self.txt(&text, &self.fonts.says, PAD + 8.0, PROFILE_RIGHT, HEADER_H + 10.0, if other.stops_m.is_some() { tone } else { p.grey });
         Ok(())
     }
 
@@ -1293,6 +1336,7 @@ impl FlightWindow {
 /// What a card's kept bitmap was drawn from: everything but the shells' launch times.
 #[derive(Clone, Debug, PartialEq)]
 struct StillKey {
+    other: Option<OtherArc>,
     preview: bool,
     distance_m: f32,
     landing_m: f32,
@@ -1320,6 +1364,7 @@ struct StillKey {
 impl StillKey {
     fn of(c: &FlightCard, scale: f32, folded: bool, view: bool, language: crate::lang::Language) -> Self {
         Self {
+            other: c.other.clone(),
             preview: c.preview,
             distance_m: c.distance_m,
             landing_m: c.landing_m,
@@ -1367,7 +1412,7 @@ impl Frame {
         let ground_end = c.ground.last().map_or(c.distance_m, |g| g.0);
         let end = ground_end.max(c.distance_m * 1.04).max(1.0);
         let (gmin, gmax) = c.ground.iter().map(|g| g.1).chain([0.0, c.landing_m]).fold((f32::MAX, f32::MIN), |(lo, hi), h| (lo.min(h), hi.max(h)));
-        let apex = c.path.iter().map(|q| q.1).fold(f32::MIN, f32::max);
+        let apex = c.path.iter().chain(c.other.iter().flat_map(|o| &o.path)).map(|q| q.1).fold(f32::MIN, f32::max);
         Self { left, right, top, bottom, end, ground_end, heights: HeightScale::new(gmin, gmax, apex, c.distance_m, bottom - top) }
     }
 
@@ -1380,7 +1425,7 @@ impl Frame {
         let ground = &scene.scenery.ground;
         let ground_last = ground.last().map_or(c.distance_m, |g| g.0);
         let mut end = (c.distance_m * 1.04).max(1.0);
-        let apex = c.path.iter().map(|q| q.1).fold(f32::MIN, f32::max);
+        let apex = c.path.iter().chain(c.other.iter().flat_map(|o| &o.path)).map(|q| q.1).fold(f32::MIN, f32::max);
         let mut tallest = apex.max(c.landing_m);
         let struck = scene.meets.stop.and_then(|stop| Some((scene.scenery.sections.get(stop.section?)?, stop)));
         if let Some((section, _)) = struck {
@@ -1457,6 +1502,7 @@ mod tests {
     fn card(landed: &[Landing]) -> FlightCard {
         let now = Instant::now();
         FlightCard {
+            other: None,
             preview: false,
             distance_m: 1000.0,
             landing_m: 0.0,

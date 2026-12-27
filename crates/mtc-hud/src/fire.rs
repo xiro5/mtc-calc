@@ -444,6 +444,17 @@ pub struct LiveShot {
     pub landing: Prediction,
 }
 
+/// An arc stopped this far short of its goal (m, or this share of the distance) is blocked.
+const SHORT_M: f64 = 15.0;
+const SHORT_SHARE: f64 = 0.03;
+
+#[derive(Clone, Debug)]
+pub struct OtherShot {
+    pub elevation: f64,
+    pub path: Vec<(f64, f64)>,
+    pub stops_m: Option<f64>,
+}
+
 /// What a prediction was made from: map, gun, mount/seat, weapon/shell, charge certainty, data state, and readout.
 #[derive(Clone, Debug, PartialEq)]
 struct PredictionKey {
@@ -816,6 +827,30 @@ impl FireControl {
     pub fn live_shot(&self) -> Option<LiveShot> {
         let (key, landing) = (self.predicted_for.as_ref()?, self.prediction?);
         Some(LiveShot { gun: key.gun, reading: key.reading, seat: key.seat, mounted: key.mounted, weapon: key.weapon.clone(), shell: key.shell.clone(), landing })
+    }
+
+    /// The loaded shell's other arc onto `goal` (m out, m above the gun's ground) from `gun`
+    /// along `azimuth`, past the arc laid at `elevation`: its elevation, its path, and how far out
+    /// it is stopped short of the goal. `None` when there is none the gun can be laid to.
+    pub fn other_arc(&self, gun: (f64, f64), (elevation, azimuth): (f64, f64), (distance, height): (f64, f64), seat: Option<CrewSeat>, mounted: Option<bool>) -> Option<OtherShot> {
+        let pick = self.shell.as_ref().filter(|p| p.charge_known)?;
+        let launch = self.launch_seated(&pick.weapon, seat, mounted);
+        let ballistics = self.ballistics.get(&format!("{}/{}", pick.weapon, pick.shell.name))?;
+        let (low, high) = launch.arcs(ballistics, distance, height);
+        // The arc farthest from the one laid: the other of the two.
+        let other = [low, high].into_iter().flatten().max_by(|a, b| (a.elevation - elevation).abs().total_cmp(&(b.elevation - elevation).abs()))?;
+        if (other.elevation - elevation).abs() < 1.0 || self.elevation_range.is_some_and(|(min, max)| other.elevation < min || other.elevation > max) {
+            return None;
+        }
+        let landing = self.landing_from(gun, (other.elevation, azimuth), seat, mounted)?;
+        let projectile = pick.shell.projectile();
+        let mut path = launch.trajectory(&projectile, other.elevation, landing.distance_m, WORLD_DEEPEST_M);
+        if let Some(stop) = landing.stop {
+            path.truncate(stop.time_s.mul_add(60.0, 1.0) as usize);
+            path.push((stop.x_m, stop.y_m));
+        }
+        let short = landing.distance_m < distance - SHORT_M.max(SHORT_SHARE * distance);
+        Some(OtherShot { elevation: other.elevation, path, stops_m: short.then_some(landing.distance_m) })
     }
 
     /// Where the loaded shell lands fired from `gun` (normalised map coordinates) at `reading`
